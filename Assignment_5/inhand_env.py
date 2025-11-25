@@ -28,12 +28,25 @@ class CanRotateEnv(gym.Env):
         self.sim.ids_by_name(["1", "0", "2", "3", "5", "4", "6", "7", "9", "8", "10", "11", "12", "13", "14", "15"], mujoco.mjtObj.mjOBJ_JOINT, 'hand') #
         self.sim.actuators_for_joints('arm') #
         self.sim.actuators_for_joints('hand') #
-        self.can_geom_id = mujoco.mj_name2id(self.sim.model, mujoco.mjtObj.mjOBJ_GEOM, "obj1")
-        self.fingertip_geom_ids = {
-            mujoco.mj_name2id(self.sim.model, mujoco.mjtObj.mjOBJ_GEOM, "fingertip"),
-            mujoco.mj_name2id(self.sim.model, mujoco.mjtObj.mjOBJ_GEOM, "fingertip_2"),
-            mujoco.mj_name2id(self.sim.model, mujoco.mjtObj.mjOBJ_GEOM, "thumb_fingertip"),
-        }
+
+        # --- Correctly identify geometries for contact detection ---
+
+        # Get all geom IDs belonging to the object body
+        self.can_geom_ids = set()
+        for i in range(self.sim.model.ngeom):
+            if self.sim.model.geom_bodyid[i] == self.obj_body_id:
+                self.can_geom_ids.add(i)
+
+        # Get all collision geom IDs belonging to the fingertip bodies
+        fingertip_body_names = ["fingertip", "fingertip_2", "fingertip_3", "thumb_fingertip"]
+        fingertip_body_ids = {mujoco.mj_name2id(self.sim.model, mujoco.mjtObj.mjOBJ_BODY, name) for name in fingertip_body_names}
+        self.fingertip_geom_ids = set()
+        for i in range(self.sim.model.ngeom):
+            # Check if the geom belongs to one of the fingertip bodies
+            if self.sim.model.geom_bodyid[i] in fingertip_body_ids:
+                # Check if it's a collision geom (group 3 in the XML)
+                if self.sim.model.geom_group[i] == 3:
+                    self.fingertip_geom_ids.add(i)
         
         # Define action and observation spaces
         self.action_space = spaces.Box(low=-0.03, high=0.03, shape=(16,), dtype=np.float32)
@@ -81,8 +94,8 @@ class CanRotateEnv(gym.Env):
             # Check if one of the geometries is the can and the other is a fingertip
             is_geom1_fingertip = geom1 in self.fingertip_geom_ids
             is_geom2_fingertip = geom2 in self.fingertip_geom_ids
-            is_geom1_can = geom1 == self.can_geom_id
-            is_geom2_can = geom2 == self.can_geom_id
+            is_geom1_can = geom1 in self.can_geom_ids
+            is_geom2_can = geom2 in self.can_geom_ids
 
             if (is_geom1_fingertip and is_geom2_can):
                 fingers_in_contact.add(geom1)
@@ -97,7 +110,13 @@ class CanRotateEnv(gym.Env):
             
         # Combine all reward components
         total_reward = rotation_reward + survival_reward + contact_reward
-        return total_reward
+        
+        return {
+            "total": total_reward,
+            "rotation": rotation_reward,
+            "survival": survival_reward,
+            "contact": contact_reward,
+        }
 
     def _is_terminated(self):
         can_z_pos = self.sim.data.xpos[self.obj_body_id][2] #
@@ -153,11 +172,12 @@ class CanRotateEnv(gym.Env):
         self.step_count += 1
         
         observation = self._get_obs()
-        reward = self._calculate_reward()
+        rewards = self._calculate_reward()
+        reward = rewards["total"]
         terminated = self._is_terminated()
         truncated = self.step_count >= MAX_EPISODE_STEPS
 
-        return observation, reward, terminated, truncated, {}
+        return observation, reward, terminated, truncated, rewards
 
     def render(self):
         if self.render_mode == "human":
