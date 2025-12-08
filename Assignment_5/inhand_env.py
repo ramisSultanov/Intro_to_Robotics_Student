@@ -4,6 +4,7 @@ import numpy as np
 import mujoco
 import mujoco.viewer as mjv
 import gymnasium as gym
+from scipy.spatial.transform import Rotation as R
 from gymnasium import spaces
 
 from simulation import Simulation
@@ -36,9 +37,10 @@ class CanRotateEnv(gym.Env):
         }
         
         # Define action and observation spaces
-        self.action_space = spaces.Box(low=-0.03, high=0.03, shape=(16,), dtype=np.float32)
+        self.n_actions = 4  # 0: Close Fingers, 1: Open Fingers, 2: Close Thumb, 3: Open Thumb
+        self.action_space = spaces.Discrete(self.n_actions)
         obs_size = len(self.sim.hand_joint_ids) + 7
-        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(obs_size,), dtype=np.float32)
+        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(obs_size,), dtype=np.float64)
 
         self.render_mode = render_mode
         if render_mode == 'human':
@@ -46,6 +48,14 @@ class CanRotateEnv(gym.Env):
         else:
             self.viewer = None
         self.step_count = 0
+
+    def get_object_z_rotation(self):
+        """Calculates the Z-axis rotation of an object from its quaternion."""
+        quat_wxyz = self.sim.data.xquat[self.obj_body_id]
+        quat_xyzw = [quat_wxyz[1], quat_wxyz[2], quat_wxyz[3], quat_wxyz[0]]
+        r = R.from_quat(quat_xyzw)
+        euler_angles_deg = r.as_euler('xyz', degrees=True)
+        return euler_angles_deg[2]
 
     def _get_obs(self):
         finger_qpos = np.array([self.sim.data.qpos[self.sim.model.jnt_qposadr[j]] for j in self.sim.hand_joint_ids]) #
@@ -59,7 +69,7 @@ class CanRotateEnv(gym.Env):
         obj_vel = np.zeros(6)
         mujoco.mj_objectVelocity(self.sim.model, self.sim.data, mujoco.mjtObj.mjOBJ_BODY, self.obj_body_id, obj_vel, 0)
         angular_velocity_z = obj_vel[2]
-        rotation_reward = angular_velocity_z * 10.0
+        rotation_reward = angular_velocity_z * 50.0  # Increased reward for rotation
         
         can_pos = self.sim.data.xpos[self.obj_body_id]
         palm_pos = self.sim.data.site_xpos[self.site_id]
@@ -144,10 +154,35 @@ class CanRotateEnv(gym.Env):
         return self._get_obs(), {}
 
     def step(self, action):
-        target_angles = np.array([self.sim.data.qpos[self.sim.model.jnt_qposadr[j]] for j in self.sim.hand_joint_ids]) + action
-        self.sim.move_gripper_to_angles(target_angles, 0.5) #
+        action_delta = 0.1  # Joint angle change per step
+        current_angles = np.array([self.sim.data.qpos[self.sim.model.jnt_qposadr[j]] for j in self.sim.hand_joint_ids])
+        target_angles = current_angles.copy()
 
-        if self.render_mode != "headless":
+        # The hand joint order is complex. We'll define thumb vs. other fingers.
+        # Based on the joint order from the XML and setup:
+        # ["1", "0", "2", "3", "5", "4", "6", "7", "9", "8", "10", "11", "12", "13", "14", "15"]
+        # The first 4 are typically thumb-related.
+        thumb_indices = [0, 1, 2, 3]
+        finger_indices = list(range(4, 16))
+
+        if action == 0:  # Close fingers
+            target_angles[finger_indices] += action_delta
+        elif action == 1:  # Open fingers
+            target_angles[finger_indices] -= action_delta
+        elif action == 2:  # Close thumb
+            target_angles[thumb_indices] += action_delta
+        elif action == 3:  # Open thumb
+            target_angles[thumb_indices] -= action_delta
+
+        # Ensure target angles are within joint limits
+        joint_ranges = self.sim.model.jnt_range[self.sim.hand_joint_ids]
+        target_angles = np.clip(target_angles, joint_ranges[:, 0], joint_ranges[:, 1])
+
+        # Move to the target angles over a short duration
+        viewer_instance = self.viewer if self.render_mode == 'human' else None
+        self.sim.move_gripper_to_angles(target_angles, duration=0.1, viewer=viewer_instance)
+
+        if self.render_mode == "human" and self.viewer:
             self.viewer.sync()
 
         self.step_count += 1
